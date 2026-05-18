@@ -3,6 +3,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import uuid
 import unittest
 from contextlib import contextmanager
@@ -944,6 +945,180 @@ class RetryCommandTests(unittest.TestCase):
         args = parser.parse_args(["retry", "--failed", "--dry-run"])
         self.assertTrue(args.failed)
         self.assertIs(args.func, paper_worker.command_retry)
+
+
+class TranslateCommandTests(unittest.TestCase):
+    def test_translate_parser_accepts_safe_backends(self):
+        parser = paper_worker.build_parser()
+
+        args = parser.parse_args(
+            [
+                "translate",
+                "--paper-id",
+                "paper-key",
+                "--backend",
+                "command",
+                "--translator-command",
+                "translator --ja",
+                "--dry-run",
+                "--overwrite",
+            ]
+        )
+
+        self.assertEqual(args.paper_id, "paper-key")
+        self.assertEqual(args.backend, "command")
+        self.assertEqual(args.translator_command, "translator --ja")
+        self.assertTrue(args.dry_run)
+        self.assertTrue(args.overwrite)
+        self.assertIs(args.func, paper_worker.command_translate)
+
+    def test_translate_parser_defaults_to_command_backend(self):
+        parser = paper_worker.build_parser()
+
+        args = parser.parse_args(["translate", "--paper-id", "paper-key"])
+
+        self.assertEqual(args.backend, "command")
+
+    def test_translate_dry_run_does_not_read_or_write_private_files(self):
+        page = notion_page(1, status="Ready to read", title="Paper")
+
+        with temporary_workspace_dir() as tmp:
+            target_dir = Path(tmp)
+            args = argparse.Namespace(
+                paper_id="paper-key",
+                limit=10,
+                dry_run=True,
+                keep_going=False,
+                overwrite=False,
+                input=None,
+                chunk_size=6000,
+                backend="passthrough",
+                translator_command="",
+            )
+
+            with (
+                patch.object(paper_worker, "find_page_for_show", return_value=(page, "Paper Key")),
+                patch.object(paper_worker, "local_folder_for_processing", return_value=target_dir),
+                patch.object(Path, "read_text", side_effect=AssertionError("dry-run must not read private text")),
+                patch.object(paper_worker, "update_page") as update_page,
+                patch("sys.stdout", new_callable=io.StringIO) as stdout,
+            ):
+                exit_code = paper_worker.command_translate(args)
+
+            self.assertEqual(exit_code, 0)
+            self.assertIn("would translate: Paper", stdout.getvalue())
+            update_page.assert_not_called()
+
+    def test_translate_passthrough_writes_parallel_and_chunk_files(self):
+        page = notion_page(1, status="Ready to read", title="Readable Paper")
+
+        with temporary_workspace_dir() as tmp:
+            target_dir = Path(tmp)
+            (target_dir / "extracted.txt").write_text("First paragraph.\n\nSecond paragraph.\n", encoding="utf-8")
+
+            with (
+                patch.object(paper_worker, "local_folder_for_processing", return_value=target_dir),
+                patch.object(paper_worker, "update_page") as update_page,
+            ):
+                result = paper_worker.translate_page(page, backend="passthrough", chunk_size=20)
+
+            self.assertIn("translated: Readable Paper", result)
+            parallel = target_dir / "translations" / "parallel.md"
+            chunk_one = target_dir / "translations" / "chunks" / "chunk-0001.md"
+            self.assertTrue(parallel.is_file())
+            self.assertTrue(chunk_one.is_file())
+            self.assertIn("First paragraph.", parallel.read_text(encoding="utf-8"))
+            self.assertIn("## Translation", chunk_one.read_text(encoding="utf-8"))
+            final_properties = update_page.call_args.args[1]
+            self.assertEqual(final_properties["Status"], {"select": {"name": "Ready to read"}})
+            self.assertEqual(final_properties["Process Tags"], {"multi_select": []})
+            self.assertEqual(final_properties["Error Message"], {"rich_text": []})
+
+    def test_translate_refuses_existing_output_without_overwrite(self):
+        page = notion_page(1, status="Ready to read", title="Readable Paper")
+
+        with temporary_workspace_dir() as tmp:
+            target_dir = Path(tmp)
+            (target_dir / "extracted.txt").write_text("Source text.\n", encoding="utf-8")
+            translations_dir = target_dir / "translations"
+            translations_dir.mkdir()
+            (translations_dir / "parallel.md").write_text("manual translation\n", encoding="utf-8")
+
+            with (
+                patch.object(paper_worker, "local_folder_for_processing", return_value=target_dir),
+                patch.object(paper_worker, "update_page") as update_page,
+                self.assertRaises(paper_worker.PaperTranslationFailure),
+            ):
+                paper_worker.translate_page(page, backend="passthrough", overwrite=False)
+
+            final_properties = update_page.call_args.args[1]
+            self.assertEqual(final_properties["Status"], {"select": {"name": "Error"}})
+            self.assertEqual(
+                final_properties["Process Tags"],
+                {"multi_select": [{"name": "translation_failed"}, {"name": "needs_manual_check"}]},
+            )
+
+    def test_translate_overwrite_removes_stale_chunk_files(self):
+        page = notion_page(1, status="Ready to read", title="Readable Paper")
+
+        with temporary_workspace_dir() as tmp:
+            target_dir = Path(tmp)
+            (target_dir / "extracted.txt").write_text("Only current chunk.\n", encoding="utf-8")
+            chunks_dir = target_dir / "translations" / "chunks"
+            chunks_dir.mkdir(parents=True)
+            (target_dir / "translations" / "parallel.md").write_text("old\n", encoding="utf-8")
+            (chunks_dir / "chunk-0001.md").write_text("old one\n", encoding="utf-8")
+            (chunks_dir / "chunk-0002.md").write_text("stale two\n", encoding="utf-8")
+
+            with (
+                patch.object(paper_worker, "local_folder_for_processing", return_value=target_dir),
+                patch.object(paper_worker, "update_page"),
+            ):
+                paper_worker.translate_page(page, backend="passthrough", overwrite=True)
+
+            self.assertTrue((chunks_dir / "chunk-0001.md").is_file())
+            self.assertFalse((chunks_dir / "chunk-0002.md").exists())
+            self.assertIn("Only current chunk.", (chunks_dir / "chunk-0001.md").read_text(encoding="utf-8"))
+
+    def test_translate_command_backend_receives_chunk_on_stdin(self):
+        completed = subprocess.CompletedProcess(["translator"], 0, stdout="翻訳\n", stderr="")
+
+        with patch.object(paper_worker.subprocess, "run", return_value=completed) as run:
+            translated = paper_worker.translate_chunk("source", "command", "translator --ja", 1, 2)
+
+        self.assertEqual(translated, "翻訳")
+        self.assertEqual(run.call_args.args[0], ["translator", "--ja"])
+        self.assertEqual(run.call_args.kwargs["input"], "source")
+        self.assertEqual(run.call_args.kwargs["env"]["PAPER_TRANSLATION_CHUNK_INDEX"], "1")
+        self.assertEqual(run.call_args.kwargs["env"]["PAPER_TRANSLATION_CHUNK_TOTAL"], "2")
+
+    def test_translate_command_backend_requires_translator_command(self):
+        with patch.dict(os.environ, {"PAPER_TRANSLATION_COMMAND": ""}, clear=False):
+            with self.assertRaises(paper_worker.PaperTranslationFailure) as caught:
+                paper_worker.translate_chunk("source", "command", "", 1, 1)
+
+        self.assertIn("translation command is required", str(caught.exception))
+
+    def test_translate_failure_records_error_properties(self):
+        page = notion_page(1, status="Ready to read", title="Readable Paper")
+
+        with temporary_workspace_dir() as tmp:
+            target_dir = Path(tmp)
+
+            with (
+                patch.object(paper_worker, "local_folder_for_processing", return_value=target_dir),
+                patch.object(paper_worker, "update_page") as update_page,
+                self.assertRaises(paper_worker.PaperTranslationFailure),
+            ):
+                paper_worker.translate_page(page, backend="passthrough")
+
+            final_properties = update_page.call_args.args[1]
+            self.assertEqual(final_properties["Status"], {"select": {"name": "Error"}})
+            self.assertEqual(
+                final_properties["Process Tags"],
+                {"multi_select": [{"name": "translation_failed"}, {"name": "needs_manual_check"}]},
+            )
+            self.assertIn("extracted text not found", final_properties["Error Message"]["rich_text"][0]["text"]["content"])
 
 
 class PreparePageTests(unittest.TestCase):

@@ -297,6 +297,21 @@ paper-worker show paper-id
 `--keep-going` を指定しない場合は最初の失敗で終了コード 1 として停止する。`--keep-going` を
 指定した場合は残りの対象を続行し、最後に 1 件でも失敗があれば終了コード 1 を返す。
 
+### `paper-worker translate` の初期版方針
+
+`paper-worker translate` は、private data storage の各論文フォルダにある `extracted.txt` を入力にして、
+同じフォルダの `translations/parallel.md` と `translations/chunks/chunk-*.md` を生成する。
+`--paper-id` を指定した場合は対象カード 1 件を処理し、未指定の場合は `Status = Ready to read` のカードを
+`--limit` 件まで処理する。`--dry-run` では Notion 更新やローカル書き込みを行わず、入力と出力予定パスだけを表示する。
+
+翻訳 backend は、実装内にローカル翻訳 API を持たせない。fixture や疎通確認には `--backend passthrough` を使い、
+実翻訳は `--backend command` と `--translator-command` または local-only の `PAPER_TRANSLATION_COMMAND` で外部コマンドへ委譲する。
+外部コマンドは chunk 本文を stdin で受け取り、翻訳結果を stdout に返す。API token、認証情報、抽出テキスト、翻訳成果物は tracked files に入れない。
+
+既存の `translations/parallel.md` がある場合、`--overwrite` なしでは上書きしない。`--overwrite` ありの再生成では
+`translations/chunks/chunk-*.md` を書き直し、前回より chunk 数が減った場合の stale chunk を残さない。
+失敗時は `Status = Error`、`Process Tags = translation_failed, needs_manual_check`、`Error Message`、`Last Processed` を更新する。
+
 ## CLI implementation status
 
 This specification includes target commands that are not all implemented yet.
@@ -309,6 +324,7 @@ Implemented commands:
 | --- | --- |
 | `status` | Shows Notion paper status counts. |
 | `prepare` | Prepares `Want to read` papers by creating private local files, downloading `paper.pdf` when `PDF URL` is present, extracting `extracted.txt` from an available PDF, creating a `summary.ja.md` stub without overwriting an existing summary, and supporting dry-run, keep-going, and skip-download operation for scheduled use. |
+| `translate` | Generates private full parallel translation Markdown from `extracted.txt`, writes `translations/parallel.md` plus chunk files, supports dry-run, overwrite, passthrough fixture checks, and external translator command delegation. |
 | `collect` | Creates Notion Inbox cards from a local candidate JSON file, with dry-run support and duplicate checks by DOI, arXiv ID, Source URL, Paper Key, and Title. |
 | `retry --failed` | Retries Notion cards with `Status = Error` by reusing the same preparation flow as `prepare`; dry-run lists targets with `Process Tags`, and keep-going continues after per-card failures. |
 | `show paper-id` | Inspects one Notion paper card and reports expected local artifact presence without printing private file bodies or personal notes. |
@@ -320,14 +336,13 @@ Implemented operational workflows:
 | Workflow | Current behavior |
 | --- | --- |
 | background `prepare --keep-going` operation | Uses Windows Scheduled Task as the documented initial runner. The task writes logs under private data storage or local-only storage and relies on the CLI to update Notion `Error` fields on failure. |
+| Notion Error view and schema docs | Required database properties, status options, the `Error` view, and compatibility notes are documented in this specification and the getting started guide. |
 
 Planned commands and dependent workflow work:
 
 | Planned item | Tracking issue |
 | --- | --- |
-| Full Japanese summary generation from `extracted.txt` | future issue |
-| `translate` | [#112](https://github.com/tomiokario/my-paper-reading-list/issues/112) |
-| Notion Error view and schema docs | [#116](https://github.com/tomiokario/my-paper-reading-list/issues/116) |
+| Full Japanese summary generation from `extracted.txt` | Not yet filed |
 
 Planned items must not be documented as available CLI behavior until their tracking
 issues are implemented. Private data boundaries still apply: PDFs, extracted text,

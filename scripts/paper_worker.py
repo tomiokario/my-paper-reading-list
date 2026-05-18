@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -58,6 +59,12 @@ class PaperPreparationFailure(PaperWorkerError):
     def __init__(self, message: str, process_tags: list[str]) -> None:
         super().__init__(message)
         self.process_tags = process_tags
+
+
+class PaperTranslationFailure(PaperWorkerError):
+    def __init__(self, message: str, process_tags: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.process_tags = process_tags or ["translation_failed", "needs_manual_check"]
 
 
 def load_dotenv(path: Path) -> None:
@@ -527,6 +534,13 @@ def local_folder_for_show(page: dict[str, Any]) -> tuple[Path | None, str]:
         return None, "Local Folder is empty and PAPER_READING_DATA_ROOT is not set"
 
 
+def local_folder_for_processing(page: dict[str, Any]) -> Path:
+    local_folder = get_text(page, "Local Folder")
+    if local_folder:
+        return Path(local_folder).expanduser()
+    return paper_dir_for(page)
+
+
 def local_artifact_statuses(paper_dir: Path) -> list[tuple[str, str]]:
     checks = [
         ("metadata.json", paper_dir / "metadata.json", "file"),
@@ -840,6 +854,256 @@ def command_retry(args: argparse.Namespace) -> int:
             print(prepare_page(page, dry_run=False, skip_download=args.skip_download))
         except Exception as exc:
             print(f"failed: {title}: {exc}", file=sys.stderr)
+            failures += 1
+            if not args.keep_going:
+                return 1
+    return 1 if failures else 0
+
+
+def chunk_text(text: str, chunk_size: int) -> list[str]:
+    if chunk_size <= 0:
+        raise PaperWorkerError("chunk size must be greater than zero")
+    stripped = text.strip()
+    if not stripped:
+        raise PaperTranslationFailure("extracted text is empty")
+
+    paragraphs = re.split(r"\n{2,}", stripped)
+    chunks: list[str] = []
+    current = ""
+    for paragraph in paragraphs:
+        paragraph = paragraph.strip()
+        if not paragraph:
+            continue
+        if len(paragraph) > chunk_size:
+            if current:
+                chunks.append(current)
+                current = ""
+            for start in range(0, len(paragraph), chunk_size):
+                chunks.append(paragraph[start : start + chunk_size])
+            continue
+        candidate = paragraph if not current else current + "\n\n" + paragraph
+        if len(candidate) <= chunk_size:
+            current = candidate
+        else:
+            chunks.append(current)
+            current = paragraph
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def translate_chunk(text: str, backend: str, translator_command: str, index: int, total: int) -> str:
+    if backend == "passthrough":
+        return text
+    if backend != "command":
+        raise PaperTranslationFailure(f"Unsupported translation backend: {backend}")
+
+    command_text = translator_command or os.environ.get("PAPER_TRANSLATION_COMMAND", "")
+    if not command_text.strip():
+        raise PaperTranslationFailure("translation command is required for --backend command")
+    command = shlex.split(command_text)
+    if not command:
+        raise PaperTranslationFailure("translation command is required for --backend command")
+
+    env = {
+        **os.environ,
+        "PAPER_TRANSLATION_CHUNK_INDEX": str(index),
+        "PAPER_TRANSLATION_CHUNK_TOTAL": str(total),
+    }
+    try:
+        completed = subprocess.run(
+            command,
+            input=text,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise PaperTranslationFailure(f"translation command timed out on chunk {index}") from exc
+
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip()
+        raise PaperTranslationFailure(
+            f"translation command failed on chunk {index} with exit code {completed.returncode}: {detail}"
+        )
+    translated = completed.stdout.strip()
+    if not translated:
+        raise PaperTranslationFailure(f"translation command returned empty output on chunk {index}")
+    return translated
+
+
+def chunk_markdown(index: int, total: int, source: str, translated: str) -> str:
+    return "\n".join(
+        [
+            f"# Chunk {index} / {total}",
+            "",
+            "## Original",
+            "",
+            source.strip(),
+            "",
+            "## Translation",
+            "",
+            translated.strip(),
+            "",
+        ]
+    )
+
+
+def parallel_markdown(title: str, source_path: Path, backend: str, chunks: list[tuple[str, str]]) -> str:
+    lines = [
+        f"# {title}",
+        "",
+        "## Metadata",
+        "",
+        f"- Source: `{source_path.name}`",
+        f"- Backend: `{backend}`",
+        f"- Chunks: {len(chunks)}",
+        "",
+        "## Parallel Translation",
+        "",
+    ]
+    for index, (source, translated) in enumerate(chunks, start=1):
+        lines.extend(
+            [
+                f"### Chunk {index}",
+                "",
+                "#### Original",
+                "",
+                source.strip(),
+                "",
+                "#### Translation",
+                "",
+                translated.strip(),
+                "",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def write_translation_outputs(
+    translations_dir: Path,
+    title: str,
+    source_path: Path,
+    backend: str,
+    chunks: list[tuple[str, str]],
+    overwrite: bool,
+) -> Path:
+    parallel_path = translations_dir / "parallel.md"
+    chunks_dir = translations_dir / "chunks"
+    if parallel_path.exists() and not overwrite:
+        raise PaperTranslationFailure(f"translation output already exists: {parallel_path}")
+
+    translations_dir.mkdir(parents=True, exist_ok=True)
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    for stale_chunk in chunks_dir.glob("chunk-*.md"):
+        stale_chunk.unlink()
+
+    total = len(chunks)
+    for index, (source, translated) in enumerate(chunks, start=1):
+        chunk_path = chunks_dir / f"chunk-{index:04d}.md"
+        chunk_path.write_text(chunk_markdown(index, total, source, translated), encoding="utf-8")
+    parallel_path.write_text(parallel_markdown(title, source_path, backend, chunks), encoding="utf-8")
+    return parallel_path
+
+
+def translate_page(
+    page: dict[str, Any],
+    dry_run: bool = False,
+    backend: str = "command",
+    translator_command: str = "",
+    chunk_size: int = 6000,
+    overwrite: bool = False,
+    input_path: Path | None = None,
+) -> str:
+    page_id = page["id"]
+    title = get_title(page) or page_id
+    target_dir = local_folder_for_processing(page)
+    source_path = input_path.expanduser() if input_path is not None else target_dir / "extracted.txt"
+    translations_dir = target_dir / "translations"
+    parallel_path = translations_dir / "parallel.md"
+
+    if dry_run:
+        return f"would translate: {title} {source_path} -> {parallel_path}"
+
+    try:
+        if not source_path.is_file():
+            raise PaperTranslationFailure(f"extracted text not found: {source_path}")
+        if parallel_path.exists() and not overwrite:
+            raise PaperTranslationFailure(f"translation output already exists: {parallel_path}")
+        source_text = source_path.read_text(encoding="utf-8")
+        source_chunks = chunk_text(source_text, chunk_size)
+        translated_chunks = [
+            (chunk, translate_chunk(chunk, backend, translator_command, index, len(source_chunks)))
+            for index, chunk in enumerate(source_chunks, start=1)
+        ]
+        output_path = write_translation_outputs(
+            translations_dir,
+            title,
+            source_path,
+            backend,
+            translated_chunks,
+            overwrite=overwrite,
+        )
+        update_page(
+            page_id,
+            {
+                "Status": status_value("Ready to read", page),
+                "Local Folder": rich_text(str(target_dir)),
+                "Process Tags": multi_select([]),
+                "Error Message": rich_text(""),
+                "Last Processed": date_value(dt.datetime.now(dt.timezone.utc)),
+            },
+        )
+        return f"translated: {title} -> {output_path}"
+    except Exception as exc:
+        process_tags = getattr(exc, "process_tags", ["translation_failed", "needs_manual_check"])
+        update_page(
+            page_id,
+            {
+                "Status": status_value("Error", page),
+                "Local Folder": rich_text(str(target_dir)),
+                "Process Tags": multi_select(process_tags),
+                "Error Message": rich_text(str(exc)),
+                "Last Processed": date_value(dt.datetime.now(dt.timezone.utc)),
+            },
+        )
+        raise
+
+
+def command_translate(args: argparse.Namespace) -> int:
+    if args.paper_id:
+        page, _ = find_page_for_show(args.paper_id)
+        pages = [] if page is None else [page]
+    else:
+        pages = query_database(
+            status_filter("Ready to read"),
+            page_size=min(args.limit, 100),
+            max_results=args.limit,
+        )
+    if not pages:
+        print("No papers to translate.")
+        return 0
+
+    failures = 0
+    for page in pages[: args.limit]:
+        try:
+            print(
+                translate_page(
+                    page,
+                    dry_run=args.dry_run,
+                    backend=args.backend,
+                    translator_command=args.translator_command,
+                    chunk_size=args.chunk_size,
+                    overwrite=args.overwrite,
+                    input_path=Path(args.input) if args.input else None,
+                )
+            )
+        except Exception as exc:
+            print(f"failed: {get_title(page) or page['id']}: {exc}", file=sys.stderr)
             failures += 1
             if not args.keep_going:
                 return 1
@@ -1567,6 +1831,27 @@ def build_parser() -> argparse.ArgumentParser:
     retry.add_argument("--skip-download", action="store_true")
     retry.add_argument("--keep-going", action="store_true")
     retry.set_defaults(func=command_retry)
+
+    translate = subparsers.add_parser("translate", help="Generate private parallel translation files")
+    translate.add_argument("--paper-id", default=None, help="Paper Key, Notion page id, Source URL, or GitHub Issue URL")
+    translate.add_argument("--limit", type=int, default=10)
+    translate.add_argument("--dry-run", action="store_true")
+    translate.add_argument("--keep-going", action="store_true")
+    translate.add_argument("--overwrite", action="store_true", help="Replace existing translations/parallel.md and chunks")
+    translate.add_argument("--input", default=None, help="Override extracted text path for fixture-scale checks")
+    translate.add_argument("--chunk-size", type=int, default=6000)
+    translate.add_argument(
+        "--backend",
+        choices=["passthrough", "command"],
+        default="command",
+        help="Translation backend; passthrough is only for fixture checks",
+    )
+    translate.add_argument(
+        "--translator-command",
+        default="",
+        help="External command that receives one source chunk on stdin and writes translated text to stdout",
+    )
+    translate.set_defaults(func=command_translate)
 
     collect = subparsers.add_parser("collect", help="Collect candidate papers into Notion Inbox")
     collect.add_argument("--input", required=True, help="Path to a JSON object or array of objects")
