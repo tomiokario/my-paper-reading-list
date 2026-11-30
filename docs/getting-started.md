@@ -112,7 +112,7 @@ PDF URL = <direct PDF URL if available>
 
 ## 5. Run the CLI
 
-This section lists implemented commands only. Planned commands such as `translate` are tracked in the README and should not be used until their issues are implemented.
+This section lists implemented commands only.
 
 Collect candidate papers into the Notion Inbox from a local JSON file:
 
@@ -180,6 +180,27 @@ Retry failed papers:
 ```powershell
 python scripts\paper_worker.py retry --failed --keep-going
 ```
+
+Preview full parallel translation generation:
+
+```powershell
+python scripts\paper_worker.py translate --paper-id paper-key --dry-run
+```
+
+Generate private translation files from `extracted.txt` with a local-only translator command:
+
+```powershell
+python scripts\paper_worker.py translate --paper-id paper-key --backend command --translator-command "your-translator-command" --overwrite
+```
+
+`translate` reads `extracted.txt` from the paper's private local folder, then writes
+`translations\parallel.md` and `translations\chunks\chunk-*.md` under that same folder.
+Use `--backend passthrough` only for fixture-scale checks; use `--backend command` with
+`--translator-command` or local-only `PAPER_TRANSLATION_COMMAND` for real translation by delegating to an
+external command that reads each chunk from stdin and writes translated text to stdout. Do not put
+translation API tokens, command credentials, extracted text, or generated translations in tracked
+files. Without `--overwrite`, existing `translations\parallel.md` is preserved and the card is
+marked `Status = Error` with `translation_failed`.
 
 Show status counts:
 
@@ -308,7 +329,7 @@ python scripts\paper_worker.py sync-github-project --owner owner --project-numbe
 - `collect` creates Notion Inbox cards only; it does not download PDFs or write private data.
 - `retry --failed` targets Notion cards with `Status = Error` and reuses the same preparation flow as `prepare`. It shows `Process Tags` in dry-run output, but does not yet dispatch separate recovery logic per tag.
 - GitHub Projects sync uses the GitHub CLI, so `gh` must be installed and authenticated with `project`.
-- Full Japanese summary generation, translation, and diagnostic display are planned in the linked issues in the README.
+- Full Japanese summary generation remains planned; translation and diagnostic display are available as implemented CLI commands.
 - Background `prepare --keep-going` operation is documented for Windows Scheduled Task in this guide.
 - Notion IDs and tokens must stay in `.env` or another local-only configuration file.
 - PDF files, extracted text, translations, personal notes, logs, and machine-specific paths must stay in private data storage or local-only files, not in tracked repository files.
